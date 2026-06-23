@@ -7,6 +7,8 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
+mod tts;
+
 // ============================================================
 // 常量
 // ============================================================
@@ -56,8 +58,6 @@ pub struct Config {
     pub keywords: Vec<String>,
     #[serde(default)]
     pub window_name: String,
-    #[serde(default)]
-    pub raw_data_file_path: Option<String>,
     #[serde(default = "default_no_repeat")]
     pub no_repeat: bool,
 }
@@ -69,7 +69,6 @@ impl Default for Config {
         Self {
             keywords: vec![],
             window_name: String::new(),
-            raw_data_file_path: None,
             no_repeat: true,
         }
     }
@@ -116,6 +115,8 @@ pub struct ProcessorState {
     seen_messages: Mutex<HashSet<String>>,
     /// 是否正在处理（对应原项目 MessageProcessor.running）
     running: Mutex<bool>,
+    /// TTS 引擎（跨平台，Android 走系统 TTS）
+    tts_engine: tts::TtsEngine,
 }
 
 // ============================================================
@@ -123,22 +124,9 @@ pub struct ProcessorState {
 // ============================================================
 
 #[tauri::command]
-fn save_config(state: State<ProcessorState>, config: Config) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    std::fs::write("config.json", json).map_err(|e| e.to_string())?;
+fn start_capture(state: State<ProcessorState>, config: Config) -> Result<(), String> {
     let mut c = lock_poison_ok(&state.config);
     *c = config;
-    Ok(())
-}
-
-#[tauri::command]
-fn get_config(state: State<ProcessorState>) -> Result<Config, String> {
-    let c = lock_poison_ok(&state.config);
-    Ok(c.clone())
-}
-
-#[tauri::command]
-fn start_capture(state: State<ProcessorState>) -> Result<(), String> {
     let mut running = lock_poison_ok(&state.running);
     *running = true;
     println!("[Capture] Started");
@@ -147,6 +135,7 @@ fn start_capture(state: State<ProcessorState>) -> Result<(), String> {
 
 #[tauri::command]
 fn stop_capture(state: State<ProcessorState>) -> Result<(), String> {
+    state.tts_engine.clear(); // 停止时清空未播放的语音队列
     let mut running = lock_poison_ok(&state.running);
     *running = false;
     println!("[Capture] Stopped");
@@ -163,16 +152,9 @@ fn get_status(state: State<ProcessorState>) -> Result<bool, String> {
 // 入口
 // ============================================================
 
-fn load_config() -> Config {
-    match std::fs::read_to_string("config.json") {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-        Err(_) => Config::default(),
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let config = load_config();
+    let config = Config::default(); // 配置由前端从 localStorage 推送
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -180,6 +162,7 @@ pub fn run() {
             config: Mutex::new(config),
             seen_messages: Mutex::new(HashSet::new()),
             running: Mutex::new(false), // 默认暂停，前端点"开始"后启动
+            tts_engine: tts::TtsEngine::new(),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -218,7 +201,7 @@ pub fn run() {
             handle.emit("server-status", &format!("listening on :{}", PCAP_SERVER_PORT))?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![save_config, get_config, start_capture, stop_capture, get_status])
+        .invoke_handler(tauri::generate_handler![start_capture, stop_capture, get_status])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -398,30 +381,7 @@ async fn try_process_game_packet(
     // 1. XOR 解密 (KEY = 0b10100101)
     let decrypted: Vec<u8> = payload.iter().map(|b| XOR_KEY ^ b).collect();
 
-    // 2. 写入原始数据文件（如果配置了路径）
-    {
-        let state = handle.state::<ProcessorState>();
-        let config = lock_poison_ok(&state.config);
-        let raw_path = config.raw_data_file_path.clone();
-        drop(config);
-        if let Some(path) = raw_path {
-            if !path.is_empty() {
-                let mut data = decrypted.clone();
-                data.extend(b"\n\n\n\n\n\n\n\n\n\n"); // 10 个换行
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map(|mut f| {
-                        use std::io::Write;
-                        let _ = f.write_all(&data);
-                        let _ = f.flush();
-                    });
-            }
-        }
-    }
-
-    // 3. 提取消息
+    // 2. 提取消息
     let messages = extract_messages(&decrypted);
     if messages.is_empty() {
         return Ok(());
@@ -455,6 +415,10 @@ async fn try_process_game_packet(
                 seen.insert(combined.clone());
             }
             let _ = tx.send(FrontendMessage::Seen(combined));
+
+            // TTS 朗读（复刻原项目 winevent.say + to_readable）
+            let readable = tts::to_readable(&msg.nickname, &msg.text);
+            state.tts_engine.speak(&readable);
         }
     }
 

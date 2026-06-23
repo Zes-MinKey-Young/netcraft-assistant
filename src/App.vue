@@ -7,9 +7,10 @@ import { listen } from "@tauri-apps/api/event";
 interface Config {
   keywords: string[];
   windowName?: string;
-  rawDataFilePath?: string;
   noRepeat: boolean;
 }
+
+const LS_KEY = "netcraft_config";
 
 // ---- 复刻 isIdentical ----
 const isIdentical = (a: string, b: string) => {
@@ -69,16 +70,17 @@ watch(ft, (newVal) => {
 });
 
 // ---- API 调用 ----
-const saveCfg = async () => {
-  await invoke("save_config", { config: config.value });
+const saveCfg = () => {
+  localStorage.setItem(LS_KEY, JSON.stringify(config.value));
 };
 
-const loadCfg = async () => {
+const loadCfg = () => {
   try {
-    config.value = await invoke<Config>("get_config");
-    kw.value = config.value.keywords.join(",");
-    const status = await invoke<boolean>("get_status");
-    on.value = status;
+    const raw = localStorage.getItem(LS_KEY);
+    if (raw) {
+      config.value = JSON.parse(raw);
+      kw.value = config.value.keywords.join(",");
+    }
   } catch {
     config.value = { keywords: [], noRepeat: true };
   }
@@ -89,7 +91,7 @@ const toggleCapture = async () => {
     await invoke("stop_capture");
     on.value = false;
   } else {
-    await invoke("start_capture");
+    await invoke("start_capture", { config: config.value });
     on.value = true;
   }
 };
@@ -151,13 +153,6 @@ html {
 </style>
 
 <template>
-  <label>存储原始数据包于：</label>
-  <input
-    type="text"
-    id="raw-data-path"
-    v-model="config.rawDataFilePath"
-  />
-
   <label>监听世界消息关键词</label>
   <input
     id="keywords"
