@@ -1,99 +1,243 @@
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
-use tauri::Emitter;
+use regex::Regex;
+use tauri::{Emitter, Manager, State};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-// ---- Data structures ----
+// ============================================================
+// 常量
+// ============================================================
 
-/// Parsed packet info sent to the frontend via Channel → Tauri event
+/// XOR 解密密钥 (同 window.py: KEY = 0b10100101)
+const XOR_KEY: u8 = 0xA5;
+/// PCAPdroid 连接端口
+const PCAP_SERVER_PORT: u16 = 19000;
+
+/// 毒化 Mutex 时不解锁 panic，而是恢复内部值继续运行
+fn lock_poison_ok<T>(mu: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mu.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 安全地从 4 字节切片构造 u32（不会 panic）
+fn read_u32_le(slice: &[u8]) -> Option<u32> {
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u32_be(slice: &[u8]) -> Option<u32> {
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+/// 将错误信息写入 errors.txt（复刻原项目）
+fn log_error(e: &dyn std::fmt::Display) {
+    let msg = format!("{}\n{}\n", e, "=".repeat(40));
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("errors.txt")
+        .map(|mut f| {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        });
+}
+
+// ============================================================
+// 数据结构
+// ============================================================
+
+/// 配置（对应 config.json）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub window_name: String,
+    #[serde(default)]
+    pub raw_data_file_path: Option<String>,
+    #[serde(default = "default_no_repeat")]
+    pub no_repeat: bool,
+}
+
+fn default_no_repeat() -> bool { true }
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            keywords: vec![],
+            window_name: String::new(),
+            raw_data_file_path: None,
+            no_repeat: true,
+        }
+    }
+}
+
+/// 村庄信息 (同 message.py: Village)
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct PacketInfo {
-    pub source: String,           // PCAPdroid 连接地址
-    pub timestamp_sec: u32,       // PCAP 秒时间戳
-    pub timestamp_usec: u32,      // PCAP 微秒时间戳
-    pub length: u32,              // 包实际长度
-    pub src_ip: Option<String>,   // 源 IP
-    pub dst_ip: Option<String>,   // 目的 IP
-    pub src_port: Option<u16>,    // 源端口 (TCP/UDP)
-    pub dst_port: Option<u16>,    // 目的端口 (TCP/UDP)
-    pub protocol: Option<String>, // 协议名
-    pub raw_size: u32,            // 原始包大小
+pub struct VillageInfo {
+    pub world: u32,
+    pub location: String,
+    pub name: String,
 }
 
-struct PcapGlobalHeader {
-    magic_number: u32,
-    _snaplen: u32,
-    _network: u32,
+impl std::fmt::Display for VillageInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}{}", self.world, self.location, self.name)
+    }
 }
 
-struct PcapPacketHeader {
-    ts_sec: u32,
-    ts_usec: u32,
-    incl_len: u32,
-    orig_len: u32,
+/// 解析后的消息 (同 message.py: Message)
+#[derive(Debug, Clone)]
+struct ParsedMessage {
+    text: String,
+    #[allow(dead_code)]
+    sender: String,
+    nickname: String,
+    village: Option<VillageInfo>,
 }
 
-// ---- Tauri commands ----
+/// 发给前端的消息枚举
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", content = "payload")]
+enum FrontendMessage {
+    Village { village: String, message: String },
+    Seen(String),
+}
+
+// ============================================================
+// Tauri 托管状态
+// ============================================================
+
+pub struct ProcessorState {
+    config: Mutex<Config>,
+    seen_messages: Mutex<HashSet<String>>,
+    /// 是否正在处理（对应原项目 MessageProcessor.running）
+    running: Mutex<bool>,
+}
+
+// ============================================================
+// Tauri 命令
+// ============================================================
 
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+fn save_config(state: State<ProcessorState>, config: Config) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    std::fs::write("config.json", json).map_err(|e| e.to_string())?;
+    let mut c = lock_poison_ok(&state.config);
+    *c = config;
+    Ok(())
 }
 
-// ---- Entry point ----
+#[tauri::command]
+fn get_config(state: State<ProcessorState>) -> Result<Config, String> {
+    let c = lock_poison_ok(&state.config);
+    Ok(c.clone())
+}
+
+#[tauri::command]
+fn start_capture(state: State<ProcessorState>) -> Result<(), String> {
+    let mut running = lock_poison_ok(&state.running);
+    *running = true;
+    println!("[Capture] Started");
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_capture(state: State<ProcessorState>) -> Result<(), String> {
+    let mut running = lock_poison_ok(&state.running);
+    *running = false;
+    println!("[Capture] Stopped");
+    Ok(())
+}
+
+#[tauri::command]
+fn get_status(state: State<ProcessorState>) -> Result<bool, String> {
+    let running = lock_poison_ok(&state.running);
+    Ok(*running)
+}
+
+// ============================================================
+// 入口
+// ============================================================
+
+fn load_config() -> Config {
+    match std::fs::read_to_string("config.json") {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => Config::default(),
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let config = load_config();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(ProcessorState {
+            config: Mutex::new(config),
+            seen_messages: Mutex::new(HashSet::new()),
+            running: Mutex::new(false), // 默认暂停，前端点"开始"后启动
+        })
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // 创建 broadcast channel：PCAP 解析线程 → Tauri 事件桥接线程
-            let (tx, _rx) = broadcast::channel::<PacketInfo>(1024);
+            // channel: 包处理线程 → 前端事件桥接
+            let (tx, _rx) = broadcast::channel::<FrontendMessage>(1024);
 
-            // 桥接任务：从 Channel 读取并 emit Tauri 事件到前端
+            // 桥接任务
             let mut rx = tx.subscribe();
             let emit_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(packet) = rx.recv().await {
-                    let _ = emit_handle.emit("pcap-packet", &packet);
+                while let Ok(msg) = rx.recv().await {
+                    match msg {
+                        FrontendMessage::Village { village, message } => {
+                            let payload = serde_json::json!({
+                                "village": village,
+                                "message": message,
+                            });
+                            let _ = emit_handle.emit("village-message", payload);
+                        }
+                        FrontendMessage::Seen(text) => {
+                            let _ = emit_handle.emit("seen-message", text);
+                        }
+                    }
                 }
             });
 
-            // 启动 TCP 服务器，监听 PCAPdroid 的连接
+            // 启动 TCP 服务器
             let server_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = start_server(server_handle, tx).await {
-                    eprintln!("[PCAP Server] Fatal error: {}", e);
+                    eprintln!("[PCAP Server] Fatal: {}", e);
                 }
             });
 
+            handle.emit("server-status", &format!("listening on :{}", PCAP_SERVER_PORT))?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet])
+        .invoke_handler(tauri::generate_handler![save_config, get_config, start_capture, stop_capture, get_status])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 
-// ---- TCP Server ----
-
-const PCAP_SERVER_PORT: u16 = 19000;
+// ============================================================
+// TCP 服务器
+// ============================================================
 
 async fn start_server(
     handle: tauri::AppHandle,
-    tx: broadcast::Sender<PacketInfo>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    tx: broadcast::Sender<FrontendMessage>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = format!("0.0.0.0:{}", PCAP_SERVER_PORT);
     let listener = TcpListener::bind(&addr).await?;
     println!("[PCAP Server] Listening on {}", addr);
-    handle.emit("server-status", &format!("listening on :{}", PCAP_SERVER_PORT))?;
 
     loop {
         let (socket, remote_addr) = listener.accept().await?;
-        println!("[PCAP Server] New connection from: {}", remote_addr);
+        println!("[PCAP Server] Connected: {}", remote_addr);
         handle.emit("server-status", &format!("connected: {}", remote_addr))?;
 
         let tx = tx.clone();
@@ -107,161 +251,431 @@ async fn start_server(
     }
 }
 
+// ============================================================
+// PCAP 连接处理
+// ============================================================
+
 async fn handle_connection(
     mut socket: tokio::net::TcpStream,
-    addr: SocketAddr,
-    tx: broadcast::Sender<PacketInfo>,
+    _addr: std::net::SocketAddr,
+    tx: broadcast::Sender<FrontendMessage>,
     handle: tauri::AppHandle,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut buf = vec![0u8; 65536];
 
-    // Step 1: 读取 PCAP Global Header（24 字节）
+    // 读取 PCAP Global Header (24 bytes)
     socket.read_exact(&mut buf[..24]).await?;
-    let global_header = parse_global_header(&buf[..24])?;
-    let little_endian = global_header.magic_number == 0xa1b2c3d4;
+    let magic = read_u32_le(&buf[0..4]).ok_or("Failed to read PCAP magic")?;
+    let little_endian = magic == 0xa1b2c3d4;
 
-    println!(
-        "[PCAP {}] Header OK | snaplen={} network={} le={}",
-        addr, global_header._snaplen, global_header._network, little_endian
-    );
+    if !little_endian && magic != 0xd4c3b2a1 {
+        return Err("Invalid PCAP magic number".into());
+    }
 
-    // Step 2: 循环读取 Packet Header (16B) + Packet Data
+    // 循环读取 PCAP 包
     loop {
-        // 读取 Packet Header
+        // 16-byte packet header
         match socket.read_exact(&mut buf[..16]).await {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                break; // 正常关闭
-            }
-            Err(e) => {
-                handle.emit("server-status", &format!("read error {}: {}", addr, e))?;
-                return Err(e.into());
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
         }
 
-        let pkt_header = parse_packet_header(&buf[..16], little_endian)?;
+        let (ts_sec, ts_usec, incl_len) = if little_endian {
+            let s = read_u32_le(&buf[0..4]).ok_or("short PCAP header")?;
+            let u = read_u32_le(&buf[4..8]).ok_or("short PCAP header")?;
+            let l = read_u32_le(&buf[8..12]).ok_or("short PCAP header")?;
+            (s, u, l)
+        } else {
+            let s = read_u32_be(&buf[0..4]).ok_or("short PCAP header")?;
+            let u = read_u32_be(&buf[4..8]).ok_or("short PCAP header")?;
+            let l = read_u32_be(&buf[8..12]).ok_or("short PCAP header")?;
+            (s, u, l)
+        };
 
-        if pkt_header.incl_len == 0 || pkt_header.incl_len > 65535 {
-            continue; // 跳过异常包
+        if incl_len == 0 || incl_len > 65500 {
+            continue;
         }
 
-        // 读取 Packet Data
-        let data_len = pkt_header.incl_len as usize;
+        let data_len = incl_len as usize;
         socket.read_exact(&mut buf[..data_len]).await?;
         let packet_data = &buf[..data_len];
 
-        // 解析 IP 层
-        let (src_ip, dst_ip, src_port, dst_port, protocol) = parse_ip_packet(packet_data);
+        // 提取 TCP payload
+        let tcp_payload = extract_tcp_payload(packet_data);
 
-        let info = PacketInfo {
-            source: addr.to_string(),
-            timestamp_sec: pkt_header.ts_sec,
-            timestamp_usec: pkt_header.ts_usec,
-            length: pkt_header.incl_len,
-            src_ip,
-            dst_ip,
-            src_port,
-            dst_port,
-            protocol,
-            raw_size: pkt_header.orig_len,
-        };
-
-        // 通过 broadcast channel 发送 → 桥接任务 emit 到前端
-        let _ = tx.send(info);
+        if let Some(payload) = tcp_payload {
+            if !payload.is_empty() {
+                process_game_packet(&handle, &tx, payload, ts_sec, ts_usec).await;
+            }
+        }
     }
 
     Ok(())
 }
 
-// ---- PCAP 格式解析 ----
+// ============================================================
+// 网络层解析：Ethernet → IPv4 → TCP → payload
+// ============================================================
 
-fn parse_global_header(data: &[u8]) -> Result<PcapGlobalHeader, &'static str> {
-    Ok(PcapGlobalHeader {
-        magic_number: u32::from_le_bytes(data[0..4].try_into().unwrap()),
-        _snaplen: u32::from_le_bytes(data[16..20].try_into().unwrap()),
-        _network: u32::from_le_bytes(data[20..24].try_into().unwrap()),
-    })
-}
-
-fn parse_packet_header(data: &[u8], little_endian: bool) -> Result<PcapPacketHeader, &'static str> {
-    let read_u32 = |off: usize| -> u32 {
-        let bytes: [u8; 4] = data[off..off + 4].try_into().unwrap();
-        if little_endian {
-            u32::from_le_bytes(bytes)
-        } else {
-            u32::from_be_bytes(bytes)
-        }
-    };
-
-    Ok(PcapPacketHeader {
-        ts_sec: read_u32(0),
-        ts_usec: read_u32(4),
-        incl_len: read_u32(8),
-        orig_len: read_u32(12),
-    })
-}
-
-// ---- IPv4 / TCP / UDP 解析 ----
-
-fn parse_ip_packet(
-    data: &[u8],
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<u16>,
-    Option<u16>,
-    Option<String>,
-) {
-    if data.len() < 20 {
-        return (None, None, None, None, None);
+fn extract_tcp_payload(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 34 {
+        return None; // 最小: 14(Ethernet) + 20(IP) + 0(TCP payload)
     }
 
-    // 判断是否为 Ethernet II 帧（前14字节是以太网头，类型字段 0x0800 = IPv4）
+    // 检查 Ethernet II 帧 (类型 0x0800 = IPv4)
     let ip_offset: usize = if data.len() >= 14 && data[12] == 0x08 && data[13] == 0x00 {
         14
     } else {
-        0 // 假设裸 IPv4
+        0 // 假设裸 IP
     };
 
     let ip = &data[ip_offset..];
     if ip.len() < 20 {
-        return (None, None, None, None, None);
+        return None;
     }
 
     let version = ip[0] >> 4;
     if version != 4 {
-        return (None, None, None, None, None); // 只处理 IPv4
+        return None;
     }
 
-    let ihl = (ip[0] & 0x0F) as usize * 4; // IP 头长度（字节）
+    let ihl = (ip[0] & 0x0F) as usize * 4;
     let proto = ip[9];
 
-    let src_ip = format!("{}.{}.{}.{}", ip[12], ip[13], ip[14], ip[15]);
-    let dst_ip = format!("{}.{}.{}.{}", ip[16], ip[17], ip[18], ip[19]);
-
-    let protocol_name = match proto {
-        1 => "ICMP",
-        6 => "TCP",
-        17 => "UDP",
-        _ => "OTHER",
+    // 只处理 TCP (proto = 6)
+    if proto != 6 {
+        return None;
     }
-    .to_string();
 
-    // 解析 TCP/UDP 端口
-    let (src_port, dst_port) = if (proto == 6 || proto == 17) && ip.len() >= ihl + 4 {
-        let transport = &ip[ihl..];
-        let sp = u16::from_be_bytes([transport[0], transport[1]]);
-        let dp = u16::from_be_bytes([transport[2], transport[3]]);
-        (Some(sp), Some(dp))
+    if ip.len() < ihl + 20 {
+        return None; // TCP 头至少 20 字节
+    }
+
+    let tcp = &ip[ihl..];
+    let tcp_data_offset = ((tcp[12] >> 4) & 0x0F) as usize * 4;
+
+    if tcp.len() < tcp_data_offset {
+        return None;
+    }
+
+    Some(&tcp[tcp_data_offset..])
+}
+
+// ============================================================
+// 游戏包处理（复刻 window.py MessageProcessor.handle）
+// ============================================================
+
+async fn process_game_packet(
+    handle: &tauri::AppHandle,
+    tx: &broadcast::Sender<FrontendMessage>,
+    payload: &[u8],
+    _ts_sec: u32,
+    _ts_usec: u32,
+) {
+    // 复刻原项目 window.py 的 try/except Exception 保护
+    if let Err(e) = try_process_game_packet(handle, tx, payload).await {
+        let msg = format!("[process_game_packet] Error: {}", e);
+        eprintln!("{}", msg);
+        log_error(&msg);
+    }
+}
+
+async fn try_process_game_packet(
+    handle: &tauri::AppHandle,
+    tx: &broadcast::Sender<FrontendMessage>,
+    payload: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 检查是否暂停（原项目 MessageProcessor.running）
+    {
+        let state = handle.state::<ProcessorState>();
+        let running = lock_poison_ok(&state.running);
+        if !*running {
+            return Ok(());
+        }
+    }
+
+    // 1. XOR 解密 (KEY = 0b10100101)
+    let decrypted: Vec<u8> = payload.iter().map(|b| XOR_KEY ^ b).collect();
+
+    // 2. 写入原始数据文件（如果配置了路径）
+    {
+        let state = handle.state::<ProcessorState>();
+        let config = lock_poison_ok(&state.config);
+        let raw_path = config.raw_data_file_path.clone();
+        drop(config);
+        if let Some(path) = raw_path {
+            if !path.is_empty() {
+                let mut data = decrypted.clone();
+                data.extend(b"\n\n\n\n\n\n\n\n\n\n"); // 10 个换行
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map(|mut f| {
+                        use std::io::Write;
+                        let _ = f.write_all(&data);
+                        let _ = f.flush();
+                    });
+            }
+        }
+    }
+
+    // 3. 提取消息
+    let messages = extract_messages(&decrypted);
+    if messages.is_empty() {
+        return Ok(());
+    }
+
+    let state = handle.state::<ProcessorState>();
+    let mut seen = lock_poison_ok(&state.seen_messages);
+    let config = lock_poison_ok(&state.config);
+    let keywords = config.keywords.clone();
+    let no_repeat = config.no_repeat;
+
+    for msg in &messages {
+        // 3a. 村庄交易信息
+        if let Some(ref v) = msg.village {
+            let village_str = format!("{}", v);
+            let _ = tx.send(FrontendMessage::Village {
+                village: village_str,
+                message: msg.text.clone(),
+            });
+        }
+
+        // 3b. 关键词匹配
+        let combined = format!("{}: {}", msg.nickname, msg.text);
+        let matched = keywords.iter().any(|kw| msg.text.contains(kw));
+
+        if matched {
+            if no_repeat {
+                if is_duplicate(&seen, &combined) {
+                    continue;
+                }
+                seen.insert(combined.clone());
+            }
+            let _ = tx.send(FrontendMessage::Seen(combined));
+        }
+    }
+
+    Ok(())
+}
+
+/// 找到 <= index 的最近 UTF-8 字符边界（稳定版 floor_char_boundary）
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// 去重：同 isIdentical 逻辑
+/// 注意：中文消息在 UTF-8 中每个字占 3 字节，按字节索引切片会 panic。
+/// 使用 floor_char_boundary 确保在合法的 UTF-8 边界上切分。
+fn is_duplicate(seen: &HashSet<String>, msg: &str) -> bool {
+    for prev in seen.iter() {
+        if msg.len() > 10 && prev.len() > 10 {
+            let l = msg.len().min(prev.len());
+            if l > 4 {
+                let cut = l - 4;
+                let msg_end = floor_char_boundary(msg, cut);
+                let prev_end = floor_char_boundary(prev, cut);
+                if msg[..msg_end] == prev[..prev_end] {
+                    return true;
+                }
+            }
+        } else if msg == prev {
+            return true;
+        }
+    }
+    false
+}
+
+// ============================================================
+// 消息协议解析（复刻 message.py extract / scan_* ）
+// ============================================================
+
+/// extract(byts) → list[Message]
+fn extract_messages(data: &[u8]) -> Vec<ParsedMessage> {
+    let mut pos = 0usize;
+    let mut messages = Vec::new();
+
+    while pos < data.len() {
+        if data[pos] == 0x08 {
+            // 扫描 \b\b\b
+            let (new_pos, valid) = scan_three_backspace(data, pos);
+            pos = new_pos;
+            if !valid {
+                continue;
+            }
+
+            // 扫描消息文本（到 0x1a）
+            let (new_pos, text) = match scan_message(data, pos) {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            pos = new_pos;
+
+            // 扫描用户名（到 "）
+            let (new_pos, username) = match scan_username(data, pos) {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            pos = new_pos;
+
+            // 扫描昵称（到 0...: 模式）
+            let (new_pos, nickname) = match scan_nickname(data, pos) {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            pos = new_pos;
+
+            // UTF-8 解码
+            let text = String::from_utf8_lossy(&text).to_string();
+            let username = String::from_utf8_lossy(&username).to_string();
+            let nickname = String::from_utf8_lossy(&nickname).to_string();
+
+            // 裁剪文本 (trim: 去掉末尾的 A-Za-z0-9/* )
+            let trimmed = trim_text(&text);
+
+            // 检测村庄
+            let village = detect_village(&trimmed);
+
+            messages.push(ParsedMessage {
+                text: trimmed,
+                sender: username,
+                nickname,
+                village,
+            });
+        } else {
+            pos += 1;
+        }
+    }
+
+    messages
+}
+
+/// scan_three_backspace: 检测 3byte/4byte 字符宽的 \b\b\b
+fn scan_three_backspace(data: &[u8], pos: usize) -> (usize, bool) {
+    // 3 字节宽 (每个字符 4 字节间隔, 含 1 字节的 \b)
+    if pos + 12 <= data.len()
+        && data[pos] == 0x08
+        && data[pos + 4] == 0x08
+        && data[pos + 8] == 0x08
+    {
+        return (pos + 12, true);
+    }
+    // 4 字节宽 (每个字符 5 字节间隔?)
+    if pos + 13 <= data.len()
+        && data[pos] == 0x08
+        && data[pos + 5] == 0x08
+        && data[pos + 9] == 0x08
+    {
+        return (pos + 13, true);
+    }
+    // 不匹配，跳过 1 字节
+    if pos + 13 <= data.len() {
+        (pos + 1, false)
     } else {
-        (None, None)
-    };
+        (data.len(), false)
+    }
+}
 
-    (
-        Some(src_ip),
-        Some(dst_ip),
-        src_port,
-        dst_port,
-        Some(protocol_name),
-    )
+/// scan_message: 读取到 0x1a，再跳过 2 字节
+fn scan_message(data: &[u8], mut pos: usize) -> Result<(usize, Vec<u8>), ()> {
+    let start = pos;
+    while pos < data.len() {
+        if data[pos] == 0x1a {
+            return Ok((pos + 2, data[start..pos].to_vec()));
+        }
+        pos += 1;
+    }
+    Err(())
+}
+
+/// scan_username: 读取到 '"'，再跳过 2 字节
+fn scan_username(data: &[u8], mut pos: usize) -> Result<(usize, Vec<u8>), ()> {
+    let start = pos;
+    while pos < data.len() {
+        if data[pos] == b'"' {
+            return Ok((pos + 2, data[start..pos].to_vec()));
+        }
+        pos += 1;
+    }
+    Err(())
+}
+
+/// scan_nickname: 读取到模式 "0 ? :"
+fn scan_nickname(data: &[u8], mut pos: usize) -> Result<(usize, Vec<u8>), ()> {
+    let start = pos;
+    while pos < data.len() {
+        if data[pos] == b'0' && pos + 2 < data.len() && data[pos + 2] == b':' {
+            return Ok((pos + 2, data[start..pos].to_vec()));
+        }
+        pos += 1;
+    }
+    Err(())
+}
+
+// ============================================================
+// trim: 去掉末尾的 A-Za-z0-9/* 字符
+// ============================================================
+
+static TRIM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9/*]+$").unwrap());
+
+fn trim_text(s: &str) -> String {
+    TRIM_RE.replace(s, "").to_string()
+}
+
+// ============================================================
+// 村庄检测（复刻 message.py Message.detect_village）
+// ============================================================
+
+static VILLAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"([1-3][0-9]?|[1-9])(东|南|西|北|中|东北|东南|西北|西南|左上|左下|右上|右下)(.+?)(收|[^A-Za-z\u4e00-\u9fa5]|出|摊位|货架|机器人)"
+    ).unwrap()
+});
+
+fn detect_village(text: &str) -> Option<VillageInfo> {
+    let caps = VILLAGE_RE.captures(text)?;
+
+    let world: u32 = caps.get(1)?.as_str().parse().ok()?;
+    let raw_location = caps.get(2)?.as_str();
+    let mut name = caps.get(3)?.as_str().to_string();
+
+    // 村庄名截断到 4 字符
+    if name.chars().count() > 4 {
+        name = name.chars().take(4).collect();
+    }
+
+    // 相对方向转绝对方向
+    let location = convert_location(raw_location);
+
+    Some(VillageInfo {
+        world,
+        location: location.to_string(),
+        name,
+    })
+}
+
+/// 相对方向 → 绝对方向 (同 message.py MAP)
+fn convert_location(loc: &str) -> &str {
+    match loc {
+        "东" => "东",
+        "南" => "南",
+        "西" => "西",
+        "北" => "北",
+        "中" => "中",
+        "东北" => "东北",
+        "东南" => "东南",
+        "西北" => "西北",
+        "西南" => "西南",
+        "左上" => "东北",
+        "左下" => "东南",
+        "右上" => "西北",
+        "右下" => "西南",
+        _ => loc,
+    }
 }
