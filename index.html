@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tauri App</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <main class="container">
+      <h1>NetCraft Assistant</h1>
+
+      <!-- PCAP Server Status -->
+      <div class="status-bar">
+        <span>Server: </span>
+        <span id="server-status" class="status-text">Starting...</span>
+        <span id="packet-count" class="packet-count">Packets: 0</span>
+      </div>
+
+      <!-- PCAP Packet Table -->
+      <div class="packet-section">
+        <h2>Captured Packets</h2>
+        <div class="table-wrapper">
+          <table id="packet-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Protocol</th>
+                <th>Source</th>
+                <th>Destination</th>
+                <th>Length</th>
+                <th>From</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

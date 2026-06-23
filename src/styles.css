@@ -1,0 +1,148 @@
+:root {
+  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 400;
+
+  color: #0f0f0f;
+  background-color: #f6f6f6;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+.container {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding: 0;
+}
+
+h1 {
+  text-align: center;
+  padding: 12px;
+  font-size: 1.2em;
+  background: #1a1a2e;
+  color: #e0e0e0;
+}
+
+/* ---- Status Bar ---- */
+.status-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 16px;
+  background: #2d2d44;
+  color: #ccc;
+  font-size: 0.85em;
+}
+.status-text {
+  color: #4caf50;
+  font-weight: 600;
+  font-family: "Consolas", "Courier New", monospace;
+}
+.packet-count {
+  margin-left: auto;
+  color: #ff9800;
+  font-weight: 600;
+}
+
+/* ---- Packet Section ---- */
+.packet-section {
+  flex: 1;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 16px;
+}
+.packet-section h2 {
+  font-size: 1em;
+  margin-bottom: 6px;
+  color: #333;
+}
+
+.table-wrapper {
+  flex: 1;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+}
+
+#packet-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82em;
+  font-family: "Consolas", "Courier New", monospace;
+}
+#packet-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+#packet-table th {
+  background: #3a3a5c;
+  color: #e0e0e0;
+  padding: 6px 10px;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#packet-table td {
+  padding: 4px 10px;
+  border-bottom: 1px solid #e0e0e0;
+  white-space: nowrap;
+}
+#packet-table tbody tr:nth-child(even) {
+  background: #f0f0f5;
+}
+#packet-table tbody tr:hover {
+  background: #dde;
+}
+
+/* ---- Dark mode ---- */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color: #f6f6f6;
+    background-color: #1e1e1e;
+  }
+
+  h1 {
+    background: #111;
+    color: #fff;
+  }
+
+  .status-bar {
+    background: #222;
+    color: #aaa;
+  }
+
+  .packet-section h2 {
+    color: #ccc;
+  }
+
+  .table-wrapper {
+    border-color: #444;
+  }
+
+  #packet-table th {
+    background: #2a2a3e;
+  }
+  #packet-table td {
+    border-bottom-color: #333;
+  }
+  #packet-table tbody tr:nth-child(even) {
+    background: #252530;
+  }
+  #packet-table tbody tr:hover {
+    background: #2f2f40;
+  }
+}
