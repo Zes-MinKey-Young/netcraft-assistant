@@ -1,13 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-
-mod tts;
 
 // ============================================================
 // 常量
@@ -115,8 +114,6 @@ pub struct ProcessorState {
     seen_messages: Mutex<HashSet<String>>,
     /// 是否正在处理（对应原项目 MessageProcessor.running）
     running: Mutex<bool>,
-    /// TTS 引擎（跨平台，Android 走系统 TTS）
-    tts_engine: tts::TtsEngine,
 }
 
 // ============================================================
@@ -135,7 +132,6 @@ fn start_capture(state: State<ProcessorState>, config: Config) -> Result<(), Str
 
 #[tauri::command]
 fn stop_capture(state: State<ProcessorState>) -> Result<(), String> {
-    state.tts_engine.clear(); // 停止时清空未播放的语音队列
     let mut running = lock_poison_ok(&state.running);
     *running = false;
     println!("[Capture] Stopped");
@@ -158,11 +154,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(ProcessorState {
             config: Mutex::new(config),
             seen_messages: Mutex::new(HashSet::new()),
             running: Mutex::new(false), // 默认暂停，前端点"开始"后启动
-            tts_engine: tts::TtsEngine::new(),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -416,9 +412,13 @@ async fn try_process_game_packet(
             }
             let _ = tx.send(FrontendMessage::Seen(combined));
 
-            // TTS 朗读（复刻原项目 winevent.say + to_readable）
-            let readable = tts::to_readable(&msg.nickname, &msg.text);
-            state.tts_engine.speak(&readable);
+            // 系统通知（替代 TTS 播报）
+            let readable = to_readable(&msg.nickname, &msg.text);
+            let _ = handle.notification()
+                .builder()
+                .title("NetCraft 关键词匹配")
+                .body(&readable)
+                .show();
         }
     }
 
@@ -642,4 +642,86 @@ fn convert_location(loc: &str) -> &str {
         "右下" => "西南",
         _ => loc,
     }
+}
+
+// ============================================================
+// 文本转可读格式（用于通知内容）
+// ============================================================
+
+static CHINESE_NUM_MAP: LazyLock<HashMap<char, &str>> = LazyLock::new(|| {
+    HashMap::from([
+        ('1', "幺"),
+        ('2', "二"),
+        ('3', "三"),
+        ('4', "四"),
+        ('5', "五"),
+        ('6', "六"),
+        ('7', "七"),
+        ('8', "八"),
+        ('9', "九"),
+        ('0', "零"),
+        ('/', "或"),
+    ])
+});
+
+fn chinese_num(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| CHINESE_NUM_MAP.get(&c).copied())
+        .collect()
+}
+
+static TNUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(t[3-9]){2,6}").unwrap());
+
+static ARMOR_RE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+    let tnames = [
+        "能量", "圣殿", "梦魇", "堕落", "T3", "t3", "魂珠", "魂铸",
+        "深渊", "黑", "黑暗", "T4", "t4", "无畏", "雨落", "羽落",
+        "神圣", "T5", "t5", "亚文", "雅文", "雅雯", "亚玟", "卓尔",
+        "艾达", "T6", "t6", "毁灭", "吞噬", "吞", "轮回", "T7", "t7",
+        "断浪", "逆流", "唤潮", "T8", "t8",
+    ];
+    let tname_expr = tnames.join("|");
+    let pattern = format!(
+        r"([1-9/]{{2,3}})(以上|)(抗|护|锋|)({})(?![皮毛定锭])",
+        tname_expr
+    );
+    fancy_regex::Regex::new(&pattern).unwrap()
+});
+
+static EMOJI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(.+?)>").unwrap());
+
+/// 将游戏消息转换为可读文本（用于通知）
+fn to_readable(nickname: &str, text: &str) -> String {
+    let mut s = text.to_lowercase();
+    s = s.replace(' ', "、");
+    s = s.replace("4399", &chinese_num("4399"));
+
+    s = TNUM_RE
+        .replace_all(&s, |caps: &regex::Captures| {
+            let matched = &caps[0];
+            let parts: Vec<&str> = matched.split('t').filter(|p| !p.is_empty()).collect();
+            parts
+                .iter()
+                .map(|p| format!("t{}", p))
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .to_string();
+
+    s = ARMOR_RE
+        .replace_all(&s, |caps: &fancy_regex::Captures| {
+            let num_part = caps.get(1).map_or("", |m| m.as_str());
+            let shang = caps.get(2).map_or("", |m| m.as_str());
+            let affix = caps.get(3).map_or("", |m| m.as_str());
+            let name = caps.get(4).map_or("", |m| m.as_str());
+            format!("、{}{}{}{}、", chinese_num(num_part), shang, affix, name)
+        })
+        .to_string();
+
+    s = EMOJI_RE.replace_all(&s, "、$1emoji、").to_string();
+
+    s = s.replace("同行", "同杭");
+
+    format!("{} 说 {}", nickname, s)
 }

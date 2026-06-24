@@ -10,8 +10,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2",
-    "@tauri-apps/plugin-opener": "^2",
+    "@tauri-apps/api": "2.10",
+    "@tauri-apps/plugin-notification": "2.2",
+    "@tauri-apps/plugin-opener": "2.4",
     "less": "^4.6.7",
     "vue": "^3.5.38"
   },
