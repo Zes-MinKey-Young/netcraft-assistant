@@ -109,47 +109,52 @@ impl TtsEngine {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let condvar = Arc::new(Condvar::new());
 
-        let q = queue.clone();
-        let cv = condvar.clone();
-
-        let worker = thread::spawn(move || {
-            match tts::Tts::default() {
-                Ok(mut tts) => {
-                    println!("[TTS] Worker started");
-                    loop {
-                        let text = {
-                            let mut guard = q.lock().unwrap();
-                            loop {
-                                match guard.pop_front() {
-                                    Some(t) => break t,
-                                    None => {
-                                        guard = cv.wait(guard).unwrap();
+        // 非 Android 平台：启动 TTS 工作线程
+        #[cfg(not(target_os = "android"))]
+        let _worker = Some({
+            let q = queue.clone();
+            let cv = condvar.clone();
+            thread::spawn(move || {
+                match tts::Tts::default() {
+                    Ok(mut tts) => {
+                        println!("[TTS] Worker started");
+                        loop {
+                            let text = {
+                                let mut guard = q.lock().unwrap();
+                                loop {
+                                    match guard.pop_front() {
+                                        Some(t) => break t,
+                                        None => {
+                                            guard = cv.wait(guard).unwrap();
+                                        }
                                     }
                                 }
+                            };
+
+                            if let Err(e) = tts.speak(&text, false) {
+                                eprintln!("[TTS] speak error: {}", e);
                             }
-                        };
 
-                        // speak(text, false) = 加入后端队列，不打断当前语音
-                        if let Err(e) = tts.speak(&text, false) {
-                            eprintln!("[TTS] speak error: {}", e);
-                        }
-
-                        // 轮询等待当前语音播完再取下一句
-                        while tts.is_speaking().unwrap_or(false) {
-                            thread::sleep(std::time::Duration::from_millis(150));
+                            while tts.is_speaking().unwrap_or(false) {
+                                thread::sleep(std::time::Duration::from_millis(150));
+                            }
                         }
                     }
+                    Err(e) => {
+                        eprintln!("[TTS] Worker init failed: {} - TTS disabled", e);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("[TTS] Worker init failed: {} - TTS disabled", e);
-                }
-            }
+            })
         });
+
+        // Android 平台：不启动 TTS，tts crate 不支持 Android
+        #[cfg(target_os = "android")]
+        let _worker: Option<thread::JoinHandle<()>> = None;
 
         TtsEngine {
             queue,
             condvar,
-            _worker: Some(worker),
+            _worker,
         }
     }
 
