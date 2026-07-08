@@ -1,0 +1,6 @@
+[http]
+check-revoke = false
+verify-ssl = true
+
+[env]
+CARGO_HTTP_SSL_VERIFY = "true"

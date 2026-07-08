@@ -1,7 +1,11 @@
-# Tauri + Vanilla TS
+# 奶块助手
 
-This template should help get you started developing with Tauri in vanilla HTML, CSS and Typescript.
+此项目用于《奶块》，一款老国产MMO-RPG兼沙盒游戏。
 
-## Recommended IDE Setup
+此软件用于自动收集世界聊天内容，支持关键词筛选，但不涉及作弊、改包、逆向等。
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+软件成功运行依赖于官方消息流量的结构稳定。若未来官方修改消息结构，可能会无法运行。
+
+大多数代码都是AI生成的。流量解密方法是早期自行研究得出的。
+
+软件在Windows端依赖于Wpcap，已包含在项目中，无需您自行安装。在安卓端你需要用PCAPdroid等VPN进行代理从而获取流量。安卓端没有研究前台服务，不能在游玩的同时持续运行。

@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { reactive, ref, watch, onMounted } from "vue";
+import { reactive, ref, watch, onMounted, computed, nextTick } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -11,6 +11,9 @@ interface Config {
 }
 
 const LS_KEY = "netcraft_config";
+
+// ---- 检测操作系统 ----
+const isWindows = ref(false);
 
 // ---- 复刻 isIdentical ----
 const isIdentical = (a: string, b: string) => {
@@ -40,10 +43,41 @@ const setVillageMessage = (village: string, message: string) => {
 };
 
 // 匹配的关键词消息 (同 window.addMessage)
-const messages = reactive<string[]>([]);
+// 现在每条消息是一个对象，包含文本和多次出现的时间戳
+interface MessageEntry {
+  text: string;
+  timestamps: number[]; // 所有出现的时间戳（秒），去重交给前端
+}
 
-const addMessage = (message: string) => {
-  messages.push(message);
+const messages = reactive<MessageEntry[]>([]);
+
+const addMessage = (text: string, timestamp: number) => {
+  // 查找是否已存在相同的消息（isIdentical 逻辑）
+  const existing = messages.find((m) => isIdentical(m.text, text));
+  if (existing) {
+    // 重复消息，追加时间戳
+    existing.timestamps.push(timestamp);
+  } else {
+    // 新消息，创建新条目
+    messages.push({ text, timestamps: [timestamp] });
+  }
+  scrollToBottom();
+};
+
+// 按最早时间排序的消息列表
+const sortedMessages = computed(() => {
+  return [...messages].sort((a, b) => a.timestamps[a.timestamps.length - 1] - b.timestamps[b.timestamps.length - 1]);
+});
+
+// 格式化时间戳为 HH:MM:SS
+const formatTime = (ts: number) => {
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
+};
+
+// 获取最近 N 次时间戳
+const recentTimestamps = (timestamps: number[], n: number) => {
+  return [...timestamps].sort((a, b) => a - b).slice(0, n);
 };
 
 // 过滤关键词
@@ -68,6 +102,30 @@ watch(ft, (newVal) => {
     .filter(Boolean)
     .forEach((s) => filter.add(s));
 });
+
+// 消息显示区域的 ref，用于自动滚动
+const seenMessagesRef = ref<HTMLElement | null>(null);
+
+const scrollToBottom = () => {
+  nextTick(() => {
+    if (seenMessagesRef.value) {
+      seenMessagesRef.value.scrollTop = seenMessagesRef.value.scrollHeight;
+    }
+  });
+};
+
+// ---- Windows 抓包控制 ----
+const windowsCaptureOn = ref(false);
+
+const toggleWindowsCapture = async () => {
+  if (windowsCaptureOn.value) {
+    await invoke("stop_windows_capture");
+    windowsCaptureOn.value = false;
+  } else {
+    await invoke("start_windows_capture");
+    windowsCaptureOn.value = true;
+  }
+};
 
 // ---- API 调用 ----
 const saveCfg = () => {
@@ -98,6 +156,11 @@ const toggleCapture = async () => {
 
 // ---- 事件监听 ----
 onMounted(async () => {
+  // 检测操作系统
+  const platformName = await invoke<string>("get_platform");
+  console.log("[App] Platform:", platformName);
+  isWindows.value = platformName === "windows";
+  
   await loadCfg();
 
   // 村庄消息
@@ -108,9 +171,9 @@ onMounted(async () => {
     }
   );
 
-  // 关键词消息
-  await listen<string>("seen-message", (event) => {
-    addMessage(event.payload);
+  // 关键词消息（新格式：{ text, timestamp }）
+  await listen<{ text: string; timestamp: number }>("seen-message", (event) => {
+    addMessage(event.payload.text, event.payload.timestamp);
   });
 
   // 服务器状态
@@ -176,9 +239,15 @@ html {
     class="whole-line"
     id="seen-messages"
     style="height: 8em; white-space: pre-wrap"
+    ref="seenMessagesRef"
   >
-    <template v-for="msg in messages" :key="msg">
-      <div v-if="[...filter].every((s) => msg.includes(s))">{{ msg }}</div>
+    <template v-for="msg in sortedMessages" :key="msg.timestamps[0]">
+      <div v-if="[...filter].every((s) => msg.text.includes(s))">
+        {{ msg.text }}
+        <span style="color: #888; font-size: 0.85em">
+          ({{ recentTimestamps(msg.timestamps, 3).map(formatTime).join(", ") }})
+        </span>
+      </div>
     </template>
   </div>
 
@@ -202,6 +271,19 @@ html {
     >
       {{ on ? "停止" : "开始" }}
     </button>
+    <!-- Windows 抓包按钮 -->
+    <button
+      v-if="isWindows"
+      id="windows-capture-btn"
+      @click="toggleWindowsCapture"
+      :style="{ backgroundColor: windowsCaptureOn ? '#f44336' : '#4CAF50' }"
+    >
+      {{ windowsCaptureOn ? "停止抓包" : "开始抓包" }}
+    </button>
   </div>
-  <div>PCAPdroid 连接端口 19000，点击"开始"后处理数据</div>
+  <div class="whole-line">
+    Windows奶块：点击“开始抓包”，然后再点击“开始”（在此之前先配置好监听关键词）
+    安卓奶块：PCAPdroid 连接端口 19000，点击"开始"后处理数据
+  </div>
+  <div class="whole-line" v-if="isWindows">Windows 抓包功能已启用</div>
 </template>

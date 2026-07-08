@@ -3,10 +3,13 @@ use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_notification::NotificationExt;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+
+mod tts;
+#[cfg(target_os = "windows")]
+mod windows_capture;
 
 // ============================================================
 // 常量
@@ -14,8 +17,8 @@ use tokio::sync::broadcast;
 
 /// XOR 解密密钥 (同 window.py: KEY = 0b10100101)
 const XOR_KEY: u8 = 0xA5;
-/// PCAPdroid 连接端口
-const PCAP_SERVER_PORT: u16 = 19000;
+/// PCAPdroid / Windows 抓包连接端口
+const PCAP_SERVER_PORT: u16 = 16000;
 
 /// 毒化 Mutex 时不解锁 panic，而是恢复内部值继续运行
 fn lock_poison_ok<T>(mu: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -102,7 +105,8 @@ struct ParsedMessage {
 #[serde(tag = "type", content = "payload")]
 enum FrontendMessage {
     Village { village: String, message: String },
-    Seen(String),
+    /// Seen 现在携带消息文本 + 时间戳（秒），去重交给前端
+    Seen { text: String, timestamp: u64 },
 }
 
 // ============================================================
@@ -144,6 +148,55 @@ fn get_status(state: State<ProcessorState>) -> Result<bool, String> {
     Ok(*running)
 }
 
+/// Windows: 启动抓包
+#[tauri::command]
+#[cfg(target_os = "windows")]
+fn start_windows_capture() -> Result<(), String> {
+    eprintln!("[Tauri] 启动 Windows 抓包...");
+    windows_capture::start_capture_by_window(
+        "奶块 [8.5.1.1]",  // 窗口名
+        16000,               // 发到本机 16000 端口
+    )
+}
+
+/// Windows: 启动抓包（非 Windows 平台的空实现）
+#[tauri::command]
+#[cfg(not(target_os = "windows"))]
+fn start_windows_capture() -> Result<(), String> {
+    eprintln!("[Tauri] 非 Windows 平台，忽略抓包请求");
+    Ok(())
+}
+
+/// Windows: 停止抓包
+#[tauri::command]
+#[cfg(target_os = "windows")]
+fn stop_windows_capture() -> Result<(), String> {
+    eprintln!("[Tauri] 停止 Windows 抓包...");
+    windows_capture::stop_capture();
+    Ok(())
+}
+
+/// Windows: 停止抓包（非 Windows 平台的空实现）
+#[tauri::command]
+#[cfg(not(target_os = "windows"))]
+fn stop_windows_capture() -> Result<(), String> {
+    eprintln!("[Tauri] 非 Windows 平台，忽略停止抓包请求");
+    Ok(())
+}
+
+/// 获取当前操作系统平台
+#[tauri::command]
+fn get_platform() -> String {
+    #[cfg(target_os = "windows")]
+    return "windows".to_string();
+    #[cfg(target_os = "linux")]
+    return "linux".to_string();
+    #[cfg(target_os = "macos")]
+    return "macos".to_string();
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    return "unknown".to_string();
+}
+
 // ============================================================
 // 入口
 // ============================================================
@@ -154,7 +207,6 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .manage(ProcessorState {
             config: Mutex::new(config),
             seen_messages: Mutex::new(HashSet::new()),
@@ -162,6 +214,27 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // Windows: 检测wpcap.dll是否可用
+            #[cfg(target_os = "windows")]
+            {
+                eprintln!("[Setup] 检测wpcap.dll...");
+                // 尝试列出网卡，这会触发wpcap.dll的加载
+                match pcap::Device::list() {
+                    Ok(devices) => {
+                        eprintln!("[Setup] wpcap.dll加载成功，找到{}个网卡", devices.len());
+                    }
+                    Err(e) => {
+                        eprintln!("[Setup] wpcap.dll加载失败: {}", e);
+                        eprintln!("[Setup] 请确保已安装Npcap并选择'WinPcap API兼容模式'");
+                    }
+                }
+            }
+
+            // 初始化 TTS（在主线程，Android 必须）
+            if !tts::init_tts() {
+                eprintln!("[TTS] 初始化失败");
+            }
 
             // channel: 包处理线程 → 前端事件桥接
             let (tx, _rx) = broadcast::channel::<FrontendMessage>(1024);
@@ -179,25 +252,36 @@ pub fn run() {
                             });
                             let _ = emit_handle.emit("village-message", payload);
                         }
-                        FrontendMessage::Seen(text) => {
-                            let _ = emit_handle.emit("seen-message", text);
+                        FrontendMessage::Seen { text, timestamp } => {
+                            let payload = serde_json::json!({
+                                "text": text,
+                                "timestamp": timestamp,
+                            });
+                            let _ = emit_handle.emit("seen-message", payload);
                         }
                     }
                 }
             });
 
-            // 启动 TCP 服务器
+            // 先启动 TCP 服务器
             let server_handle = handle.clone();
+            let tx_clone = tx.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = start_server(server_handle, tx).await {
-                    eprintln!("[PCAP Server] Fatal: {}", e);
+                eprintln!("[Setup] 启动 TCP 服务器...");
+                if let Err(e) = start_server(server_handle, tx_clone).await {
+                    eprintln!("[Setup] TCP 服务器启动失败: {}", e);
                 }
             });
 
-            handle.emit("server-status", &format!("listening on :{}", PCAP_SERVER_PORT))?;
+            // Windows: 不自动启动抓包，等用户点击按钮
+            #[cfg(target_os = "windows")]
+            {
+                eprintln!("[Setup] Windows 抓包已就绪，等待用户启动...");
+            }
+
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_capture, stop_capture, get_status])
+        .invoke_handler(tauri::generate_handler![start_capture, stop_capture, get_status, start_windows_capture, stop_windows_capture, get_platform])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -252,12 +336,19 @@ async fn handle_connection(
     }
 
     // 循环读取 PCAP 包
+    let mut packet_count = 0u64;
     loop {
         // 16-byte packet header
         match socket.read_exact(&mut buf[..16]).await {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                eprintln!("[PCAP Server] Connection closed, total packets: {}", packet_count);
+                break;
+            }
+            Err(e) => {
+                eprintln!("[PCAP Server] Read error: {}", e);
+                return Err(e.into());
+            }
         }
 
         let (ts_sec, ts_usec, incl_len) = if little_endian {
@@ -273,6 +364,7 @@ async fn handle_connection(
         };
 
         if incl_len == 0 || incl_len > 65500 {
+            eprintln!("[PCAP Server] Invalid packet length: {}", incl_len);
             continue;
         }
 
@@ -280,13 +372,23 @@ async fn handle_connection(
         socket.read_exact(&mut buf[..data_len]).await?;
         let packet_data = &buf[..data_len];
 
+        packet_count += 1;
+        if packet_count % 100 == 0 {
+            eprintln!("[PCAP Server] Received {} packets", packet_count);
+        }
+
         // 提取 TCP payload
         let tcp_payload = extract_tcp_payload(packet_data);
 
         if let Some(payload) = tcp_payload {
             if !payload.is_empty() {
+                eprintln!("[PCAP Server] Packet #{}: {} bytes payload", packet_count, payload.len());
                 process_game_packet(&handle, &tx, payload, ts_sec, ts_usec).await;
+            } else {
+                eprintln!("[PCAP Server] Packet #{}: empty payload", packet_count);
             }
+        } else {
+            eprintln!("[PCAP Server] Packet #{}: no TCP payload (maybe UDP or non-TCP)", packet_count);
         }
     }
 
@@ -384,10 +486,8 @@ async fn try_process_game_packet(
     }
 
     let state = handle.state::<ProcessorState>();
-    let mut seen = lock_poison_ok(&state.seen_messages);
     let config = lock_poison_ok(&state.config);
     let keywords = config.keywords.clone();
-    let no_repeat = config.no_repeat;
 
     for msg in &messages {
         // 3a. 村庄交易信息
@@ -399,26 +499,26 @@ async fn try_process_game_packet(
             });
         }
 
-        // 3b. 关键词匹配
-        let combined = format!("{}: {}", msg.nickname, msg.text);
+        // 3b. 关键词匹配（去重交给前端）
+        let combined = format!("{} ({}): {}", msg.nickname, msg.sender, msg.text);
         let matched = keywords.iter().any(|kw| msg.text.contains(kw));
 
         if matched {
-            if no_repeat {
-                if is_duplicate(&seen, &combined) {
-                    continue;
-                }
-                seen.insert(combined.clone());
-            }
-            let _ = tx.send(FrontendMessage::Seen(combined));
+            // 获取当前时间戳（秒）
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let _ = tx.send(FrontendMessage::Seen {
+                text: combined,
+                timestamp,
+            });
 
-            // 系统通知（替代 TTS 播报）
+            // TTS 播报（no_repeat 控制交给前端）
             let readable = to_readable(&msg.nickname, &msg.text);
-            let _ = handle.notification()
-                .builder()
-                .title("NetCraft 关键词匹配")
-                .body(&readable)
-                .show();
+            if let Err(e) = tts::speak(&readable) {
+                eprintln!("[TTS] 播报失败: {}", e);
+            }
         }
     }
 
