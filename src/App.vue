@@ -66,7 +66,7 @@ const addMessage = (text: string, timestamp: number) => {
 
 // 按最早时间排序的消息列表
 const sortedMessages = computed(() => {
-  return [...messages].sort((a, b) => a.timestamps[a.timestamps.length - 1] - b.timestamps[b.timestamps.length - 1]);
+  return [...new Set(messages)].sort((a, b) => a.timestamps[a.timestamps.length - 1] - b.timestamps[b.timestamps.length - 1]);
 });
 
 // 格式化时间戳为 HH:MM:SS

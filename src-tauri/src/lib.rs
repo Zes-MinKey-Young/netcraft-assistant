@@ -154,7 +154,7 @@ fn get_status(state: State<ProcessorState>) -> Result<bool, String> {
 fn start_windows_capture() -> Result<(), String> {
     eprintln!("[Tauri] 启动 Windows 抓包...");
     windows_capture::start_capture_by_window(
-        "奶块 [8.5.1.1]",  // 窗口名
+        Regex::new("^奶块\\s*\\[.+\\]$").unwrap(),  // 窗口名
         16000,               // 发到本机 16000 端口
     )
 }
@@ -486,8 +486,10 @@ async fn try_process_game_packet(
     }
 
     let state = handle.state::<ProcessorState>();
+    let mut seen = lock_poison_ok(&state.seen_messages);
     let config = lock_poison_ok(&state.config);
     let keywords = config.keywords.clone();
+    let no_repeat = config.no_repeat;
 
     for msg in &messages {
         // 3a. 村庄交易信息
@@ -499,7 +501,7 @@ async fn try_process_game_packet(
             });
         }
 
-        // 3b. 关键词匹配（去重交给前端）
+        // 3b. 关键词匹配
         let combined = format!("{} ({}): {}", msg.nickname, msg.sender, msg.text);
         let matched = keywords.iter().any(|kw| msg.text.contains(kw));
 
@@ -509,15 +511,23 @@ async fn try_process_game_packet(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+
+            // 始终发给前端（前端负责去重和时间记录）
             let _ = tx.send(FrontendMessage::Seen {
-                text: combined,
+                text: combined.clone(),
                 timestamp,
             });
 
-            // TTS 播报（no_repeat 控制交给前端）
-            let readable = to_readable(&msg.nickname, &msg.text);
-            if let Err(e) = tts::speak(&readable) {
-                eprintln!("[TTS] 播报失败: {}", e);
+            // TTS 播报：仅在非重复或 no_repeat 关闭时朗读
+            let is_dup = is_duplicate(&seen, &combined);
+            if !is_dup || !no_repeat {
+                let readable = to_readable(&msg.nickname, &msg.text);
+                if let Err(e) = tts::speak(&readable) {
+                    eprintln!("[TTS] 播报失败: {}", e);
+                }
+            }
+            if !is_dup {
+                seen.insert(combined.clone());
             }
         }
     }
@@ -736,10 +746,10 @@ fn convert_location(loc: &str) -> &str {
         "东南" => "东南",
         "西北" => "西北",
         "西南" => "西南",
-        "左上" => "东北",
-        "左下" => "东南",
-        "右上" => "西北",
-        "右下" => "西南",
+        "右上" => "东北",
+        "右下" => "东南",
+        "左上" => "西北",
+        "左下" => "西南",
         _ => loc,
     }
 }

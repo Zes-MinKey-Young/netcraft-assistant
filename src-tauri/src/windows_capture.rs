@@ -18,6 +18,8 @@ static STOP_FLAG: once_cell::sync::Lazy<Arc<AtomicBool>> = once_cell::sync::Lazy
 });
 
 #[cfg(target_os = "windows")]
+use regex::Regex;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::*;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -28,9 +30,9 @@ use windows_sys::Win32::Networking::WinSock::AF_INET;
 
 /// 通过窗口标题找进程 ID（纯 Rust 实现，调用 Windows API）
 #[cfg(target_os = "windows")]
-fn find_process_by_window(window_title: &str) -> Option<u32> {
+fn find_process_by_window(window_title_regex: Regex) -> Option<u32> {
     struct EnumData {
-        title: String,
+        title: Regex,
         pid: Option<u32>,
     }
 
@@ -53,7 +55,7 @@ fn find_process_by_window(window_title: &str) -> Option<u32> {
         let title = String::from_utf16_lossy(&buf[..len as usize]);
 
         // 检查标题是否包含目标字符串
-        if title.contains(&data.title) {
+        if data.title.is_match(&title) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
             data.pid = Some(pid);
@@ -65,7 +67,7 @@ fn find_process_by_window(window_title: &str) -> Option<u32> {
     }
 
     let mut data = EnumData {
-        title: window_title.to_string(),
+        title: window_title_regex.clone(),
         pid: None,
     };
 
@@ -77,7 +79,7 @@ fn find_process_by_window(window_title: &str) -> Option<u32> {
     }
 
     if data.pid.is_none() {
-        eprintln!("[Windows抓包] 未找到窗口: {}", window_title);
+        eprintln!("[Windows抓包] 未找到窗口: {}", window_title_regex.to_string());
     }
 
     data.pid
@@ -151,14 +153,14 @@ fn get_process_tcp_ports(pid: u32) -> HashSet<u16> {
 
 /// 启动抓包（通过窗口名找进程，抓该进程的包）
 #[cfg(target_os = "windows")]
-pub fn start_capture_by_window(window_title: &str, target_port: u16) -> Result<(), String> {
+pub fn start_capture_by_window(window_title_regex: Regex, target_port: u16) -> Result<(), String> {
     // 重置停止标志
     STOP_FLAG.store(false, Ordering::Relaxed);
     eprintln!("[Windows抓包] 重置停止标志");
 
     // 查找进程 ID
-    let pid = find_process_by_window(window_title)
-        .ok_or_else(|| format!("找不到窗口: {}", window_title))?;
+    let pid = find_process_by_window(window_title_regex.clone())
+        .ok_or_else(|| format!("找不到窗口: {}", window_title_regex.to_string()))?;
 
     eprintln!("[Windows抓包] 找到进程 ID: {}", pid);
 
